@@ -1,0 +1,241 @@
+//! Two cores talking over loopback: pairing, battery, reconnect after restart,
+//! pinned-certificate rejection, and unpair.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    time::Duration,
+};
+
+use linkcraft_core::{
+    Battery, Core, CoreConfig, CoreEvent, NetworkPolicy,
+    cert::LocalIdentity,
+    packet::{self, Packet},
+};
+use tokio::sync::broadcast::Receiver;
+
+fn free_port() -> u16 {
+    // Bind both TCP and UDP to make sure the port is free for either use.
+    loop {
+        let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = udp.local_addr().unwrap().port();
+        if std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+struct Node {
+    core: Core,
+    events: Receiver<CoreEvent>,
+    udp: u16,
+}
+
+async fn start(dir: &Path, name: &str, udp: u16, tcp: u16) -> Node {
+    let mut config = CoreConfig::new(dir, name);
+    config.udp_port = udp;
+    config.tcp_ports = tcp..=tcp;
+    config.network = NetworkPolicy::Any;
+    let core = Core::start(config).await.unwrap();
+    let events = core.subscribe();
+    Node { core, events, udp }
+}
+
+async fn wait_for(
+    events: &mut Receiver<CoreEvent>,
+    what: &str,
+    pred: impl Fn(&CoreEvent) -> bool,
+) -> CoreEvent {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let e = events.recv().await.unwrap();
+            if pred(&e) {
+                return e;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// `a` announces itself to `b`; `b` connects back. Waits until both see the link.
+async fn link(a: &mut Node, b: &mut Node) -> (bool, bool) {
+    a.core
+        .connect_to(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), b.udp))
+        .await
+        .unwrap();
+    let a_id = a.core.device_id().to_string();
+    let b_id = b.core.device_id().to_string();
+    let ea = wait_for(
+        &mut a.events,
+        "a connected",
+        |e| matches!(e, CoreEvent::DeviceConnected { device_id, .. } if *device_id == b_id),
+    )
+    .await;
+    let eb = wait_for(
+        &mut b.events,
+        "b connected",
+        |e| matches!(e, CoreEvent::DeviceConnected { device_id, .. } if *device_id == a_id),
+    )
+    .await;
+    let paired = |e: CoreEvent| match e {
+        CoreEvent::DeviceConnected { paired, .. } => paired,
+        _ => unreachable!(),
+    };
+    (paired(ea), paired(eb))
+}
+
+async fn pair(a: &mut Node, b: &mut Node) {
+    let b_id = b.core.device_id().to_string();
+    let a_id = a.core.device_id().to_string();
+    let code = a.core.request_pair(&b_id).await.unwrap();
+    let CoreEvent::PairRequested {
+        code: b_code, name, ..
+    } = wait_for(&mut b.events, "pair request", |e| {
+        matches!(e, CoreEvent::PairRequested { .. })
+    })
+    .await
+    else {
+        unreachable!()
+    };
+    assert_eq!(code, b_code, "both sides show the same verification code");
+    assert_eq!(name, "Alpha PC");
+    b.core.accept_pair(&a_id).await.unwrap();
+    wait_for(
+        &mut a.events,
+        "a paired",
+        |e| matches!(e, CoreEvent::Paired { device_id } if *device_id == b_id),
+    )
+    .await;
+}
+
+fn battery_packet(charge: i32) -> Packet {
+    Packet::new(
+        packet::BATTERY,
+        &Battery {
+            current_charge: charge,
+            is_charging: true,
+            threshold_event: None,
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pair_battery_restart_reconnect_and_unpair() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ports = [free_port(), free_port(), free_port(), free_port()];
+    let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
+    let mut b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
+    let (a_id, b_id) = (
+        a.core.device_id().to_string(),
+        b.core.device_id().to_string(),
+    );
+
+    assert_eq!(link(&mut a, &mut b).await, (false, false));
+
+    // Before pairing, non-pair packets are dropped.
+    b.core.send_packet(&a_id, battery_packet(50)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(a.core.battery(&b_id), None);
+
+    pair(&mut a, &mut b).await;
+    b.core.send_packet(&a_id, battery_packet(76)).await.unwrap();
+    let e = wait_for(&mut a.events, "battery", |e| {
+        matches!(e, CoreEvent::Battery { .. })
+    })
+    .await;
+    assert_eq!(
+        e,
+        CoreEvent::Battery {
+            device_id: b_id.clone(),
+            battery: Battery {
+                current_charge: 76,
+                is_charging: true,
+                threshold_event: None
+            }
+        }
+    );
+    assert_eq!(a.core.battery(&b_id).unwrap().current_charge, 76);
+
+    // Restart both: they reconnect already paired, no prompts.
+    drop((a, b));
+    let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
+    let mut b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
+    assert_eq!(a.core.device_id(), a_id);
+    assert_eq!(link(&mut b, &mut a).await, (true, true));
+    let listed = a.core.devices();
+    assert!(
+        listed
+            .iter()
+            .any(|d| d.device_id == b_id && d.paired && d.connected)
+    );
+
+    // Unpair from A removes trust on both sides.
+    a.core.unpair(&b_id).await.unwrap();
+    wait_for(
+        &mut b.events,
+        "b unpaired",
+        |e| matches!(e, CoreEvent::Unpaired { device_id } if *device_id == a_id),
+    )
+    .await;
+    assert!(a.core.devices().iter().all(|d| !d.paired));
+    assert!(b.core.devices().iter().all(|d| !d.paired));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn changed_certificate_on_paired_device_is_refused() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ports = [free_port(), free_port(), free_port(), free_port()];
+    let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
+    let mut b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
+    let b_id = b.core.device_id().to_string();
+    link(&mut a, &mut b).await;
+    pair(&mut a, &mut b).await;
+    drop((a, b));
+
+    // B comes back with the same device ID but a new key.
+    LocalIdentity::create_with_id(db.path(), &b_id).unwrap();
+    let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
+    let b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
+    assert_eq!(b.core.device_id(), b_id);
+
+    a.core
+        .connect_to(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), b.udp))
+        .await
+        .unwrap();
+    wait_for(
+        &mut a.events,
+        "mismatch",
+        |e| matches!(e, CoreEvent::CertificateMismatch { device_id } if *device_id == b_id),
+    )
+    .await;
+    assert!(!a.core.is_connected(&b_id));
+
+    // After unpairing, the new certificate can pair again.
+    a.core.unpair(&b_id).await.unwrap();
+    let mut b = b;
+    assert_eq!(link(&mut a, &mut b).await, (false, true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_pair_request() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = start(da.path(), "Alpha PC", free_port(), free_port()).await;
+    let mut b = start(db.path(), "Beta Phone", free_port(), free_port()).await;
+    let (a_id, b_id) = (
+        a.core.device_id().to_string(),
+        b.core.device_id().to_string(),
+    );
+    link(&mut a, &mut b).await;
+    a.core.request_pair(&b_id).await.unwrap();
+    wait_for(&mut b.events, "pair request", |e| {
+        matches!(e, CoreEvent::PairRequested { .. })
+    })
+    .await;
+    b.core.reject_pair(&a_id).await.unwrap();
+    wait_for(&mut a.events, "rejected", |e| {
+        matches!(e, CoreEvent::PairRejected { .. })
+    })
+    .await;
+    assert!(a.core.devices().iter().all(|d| !d.paired));
+}

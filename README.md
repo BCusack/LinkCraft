@@ -24,7 +24,7 @@ Out of scope for v1: iPhone, Bluetooth calls, use outside the local network, mac
 ## How it works
 
 - **Windows app:** [Tauri 2](https://v2.tauri.app/) (Rust core + React/TypeScript UI), running as a tray service.
-- **Sync protocol:** the open [KDE Connect](https://kdeconnect.kde.org/) protocol over TLS on your LAN, via the MIT-licensed [kdeconnect-proto](https://docs.rs/crate/kdeconnect-proto/latest) crate.
+- **Sync protocol:** the open [KDE Connect](https://kdeconnect.kde.org/) protocol over TLS on your LAN, implemented in LinkCraft's own Rust core (tokio + rustls).
 - **Phone app:** the stock KDE Connect Android app until v1.0, then LinkCraft's own Kotlin companion (installed outside the Play Store).
 - **Mirroring:** [scrcpy](https://github.com/Genymobile/scrcpy) 5.0+, bundled.
 
