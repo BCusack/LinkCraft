@@ -32,3 +32,8 @@ app/src-tauri/binaries/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local
+*.log
+.claude/settings.local.json
+*.tsbuildinfo
