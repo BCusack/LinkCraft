@@ -241,3 +241,75 @@ async fn rejected_pair_request() {
     .await;
     assert!(a.core.devices().iter().all(|d| !d.paired));
 }
+
+fn notification(id: &str, title: &str) -> linkcraft_core::Notification {
+    linkcraft_core::Notification {
+        id: id.into(),
+        app_name: Some("Example Chat".into()),
+        title: Some(title.into()),
+        text: Some("Hello".into()),
+        silent: Some(false),
+        request_reply_id: Some("00000000-0000-0000-0000-000000000001".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notifications_post_update_cancel_and_dismiss() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut a = start(da.path(), "Alpha PC", free_port(), free_port()).await;
+    let mut b = start(db.path(), "Beta Phone", free_port(), free_port()).await;
+    let (a_id, b_id) = (
+        a.core.device_id().to_string(),
+        b.core.device_id().to_string(),
+    );
+    link(&mut a, &mut b).await;
+    pair(&mut a, &mut b).await;
+
+    let posted = |id: &'static str| move |e: &CoreEvent| matches!(e, CoreEvent::Notification { notification, .. } if notification.id == id);
+    let cancelled = |want: &'static str| move |e: &CoreEvent| matches!(e, CoreEvent::NotificationCancelled { id, .. } if id == want);
+    let send = |n: linkcraft_core::Notification| Packet::new(packet::NOTIFICATION, &n);
+
+    // Post two, then update the first in place.
+    b.core
+        .send_packet(&a_id, send(notification("n1", "First")))
+        .await
+        .unwrap();
+    wait_for(&mut a.events, "n1", posted("n1")).await;
+    b.core
+        .send_packet(&a_id, send(notification("n2", "Second")))
+        .await
+        .unwrap();
+    wait_for(&mut a.events, "n2", posted("n2")).await;
+    b.core
+        .send_packet(&a_id, send(notification("n1", "First, edited")))
+        .await
+        .unwrap();
+    wait_for(&mut a.events, "n1 update", posted("n1")).await;
+    let open = a.core.notifications(&b_id);
+    assert_eq!(open.len(), 2);
+    assert_eq!(open[0].title.as_deref(), Some("First, edited"));
+
+    // Closed on the phone.
+    let cancel = linkcraft_core::Notification {
+        id: "n2".into(),
+        is_cancel: Some(true),
+        ..Default::default()
+    };
+    b.core.send_packet(&a_id, send(cancel)).await.unwrap();
+    wait_for(&mut a.events, "n2 cancelled", cancelled("n2")).await;
+    assert_eq!(a.core.notifications(&b_id).len(), 1);
+
+    // Dismissed on the PC; reply and action packets go out without error.
+    a.core
+        .reply_notification(&b_id, "00000000-0000-0000-0000-000000000001", "Hi")
+        .await
+        .unwrap();
+    a.core
+        .notification_action(&b_id, "n1", "Open")
+        .await
+        .unwrap();
+    a.core.dismiss_notification(&b_id, "n1").await.unwrap();
+    wait_for(&mut a.events, "n1 dismissed", cancelled("n1")).await;
+    assert!(a.core.notifications(&b_id).is_empty());
+}

@@ -4,7 +4,7 @@ use std::{io::Write, net::IpAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use linkcraft_core::{Battery, Core, CoreConfig, CoreEvent};
+use linkcraft_core::{Battery, Core, CoreConfig, CoreEvent, Notification};
 use tokio::{sync::broadcast::error::RecvError, time::Instant};
 
 #[derive(Parser)]
@@ -59,6 +59,34 @@ enum Command {
         /// Seconds to wait.
         #[arg(long, default_value_t = 30)]
         timeout: u64,
+    },
+    /// Show phone notifications as they arrive (prints their text). Ctrl+C to stop.
+    Notifications {
+        #[command(flatten)]
+        target: Target,
+        /// Seconds to run (default: until Ctrl+C).
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
+    /// Reply to a notification, using the reply ID that `notifications` shows.
+    Reply {
+        reply_id: String,
+        message: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Close a notification on the phone.
+    Dismiss {
+        id: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Press a notification action, e.g. "Mark as read".
+    Action {
+        id: String,
+        action: String,
+        #[command(flatten)]
+        target: Target,
     },
     /// Unpair a device here, and on the phone too if it connects in time.
     Unpair {
@@ -115,7 +143,145 @@ async fn main() -> Result<()> {
             timeout,
         } => battery(&core, ip, device, timeout).await,
         Command::Unpair { device, wait } => unpair(&core, &device, wait).await,
+        Command::Notifications { target, timeout } => notifications(&core, &target, timeout).await,
+        Command::Reply {
+            reply_id,
+            message,
+            target,
+        } => {
+            let device = connect_paired(&core, &target).await?;
+            core.reply_notification(&device, &reply_id, &message)
+                .await?;
+            settle().await;
+            println!("Reply sent.");
+            Ok(())
+        }
+        Command::Dismiss { id, target } => {
+            let device = connect_paired(&core, &target).await?;
+            core.dismiss_notification(&device, &id).await?;
+            settle().await;
+            println!("Dismissed.");
+            Ok(())
+        }
+        Command::Action { id, action, target } => {
+            let device = connect_paired(&core, &target).await?;
+            core.notification_action(&device, &id, &action).await?;
+            settle().await;
+            println!("Action sent.");
+            Ok(())
+        }
     }
+}
+
+/// Which phone to talk to.
+#[derive(clap::Args)]
+struct Target {
+    /// Phone IP, for networks that block broadcasts.
+    #[arg(long)]
+    ip: Option<IpAddr>,
+    /// Device ID (defaults to the first paired device that connects).
+    #[arg(long)]
+    device: Option<String>,
+    /// Seconds to wait for the phone to connect.
+    #[arg(long, default_value_t = 30)]
+    wait: u64,
+}
+
+/// Wait for a paired device to connect; returns its ID.
+async fn connect_paired(core: &Core, target: &Target) -> Result<String> {
+    let mut events = core.subscribe();
+    if let Some(ip) = target.ip {
+        core.connect_to_ip(ip).await?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(target.wait);
+    while let Some(event) = next_event(&mut events, deadline).await? {
+        match event {
+            CoreEvent::DeviceConnected {
+                device_id,
+                paired: true,
+                ..
+            } if wanted(&target.device, &device_id) => return Ok(device_id),
+            CoreEvent::DeviceConnected {
+                device_id,
+                name,
+                paired: false,
+            } if wanted(&target.device, &device_id) => {
+                eprintln!(
+                    "\"{name}\" connected but is not paired. Run `linkcraft-cli pair` first."
+                );
+            }
+            CoreEvent::CertificateMismatch { device_id } if wanted(&target.device, &device_id) => {
+                bail!("{device_id} presented a different certificate; unpair and pair again")
+            }
+            _ => {}
+        }
+    }
+    bail!(
+        "no paired phone connected within {}s. Is it on the same Wi-Fi?",
+        target.wait
+    )
+}
+
+/// Give the link a moment to deliver the last packet before the core stops.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+async fn notifications(core: &Core, target: &Target, timeout: Option<u64>) -> Result<()> {
+    let mut events = core.subscribe();
+    let device = connect_paired(core, target).await?;
+    eprintln!("Connected. Waiting for notifications (Ctrl+C to stop)…");
+    let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(u64::MAX / 4));
+    while let Some(event) = next_event(&mut events, deadline).await? {
+        match event {
+            CoreEvent::Notification {
+                device_id,
+                notification: n,
+            } if device_id == device => println!("{}", notification_text(&n, now_millis())),
+            CoreEvent::NotificationCancelled { device_id, id } if device_id == device => {
+                println!("closed  {id}");
+            }
+            CoreEvent::DeviceDisconnected { device_id } if device_id == device => {
+                bail!("the phone disconnected")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// One notification as text. New ones show how long they took to arrive
+/// (phone clock to PC clock, so it is only as good as the clocks' sync).
+fn notification_text(n: &Notification, now_ms: i64) -> String {
+    let field = |v: &Option<String>| v.clone().unwrap_or_default();
+    let delay = match (
+        n.silent,
+        n.time.as_deref().and_then(|t| t.parse::<i64>().ok()),
+    ) {
+        (Some(true), _) => " (already open)".to_string(),
+        (_, Some(t)) => format!(" (+{:.1}s)", (now_ms - t) as f64 / 1000.0),
+        _ => String::new(),
+    };
+    let mut out = format!(
+        "[{}] {}: {}{delay}\n  id: {}",
+        field(&n.app_name),
+        field(&n.title),
+        field(&n.text),
+        n.id
+    );
+    if let Some(r) = &n.request_reply_id {
+        out.push_str(&format!("\n  reply id: {r}"));
+    }
+    if let Some(a) = n.actions.as_ref().filter(|a| !a.is_empty()) {
+        out.push_str(&format!("\n  actions: {}", a.join(", ")));
+    }
+    out
 }
 
 fn init_logging(packet_log: bool) {
@@ -346,5 +512,34 @@ mod tests {
         assert_eq!(battery_text(&b(76, true, None)), "76%, charging");
         assert_eq!(battery_text(&b(14, false, Some(1))), "14%, low");
         assert_eq!(battery_text(&b(-1, false, None)), "no battery");
+    }
+
+    #[test]
+    fn notification_text_formats() {
+        let n = Notification {
+            id: "n1".into(),
+            app_name: Some("Example Chat".into()),
+            title: Some("Test Contact".into()),
+            text: Some("Hello".into()),
+            time: Some("1000".into()),
+            silent: Some(false),
+            request_reply_id: Some("r1".into()),
+            actions: Some(vec!["Open".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            notification_text(&n, 1500),
+            "[Example Chat] Test Contact: Hello (+0.5s)\n  id: n1\n  reply id: r1\n  actions: Open"
+        );
+        let old = Notification {
+            silent: Some(true),
+            request_reply_id: None,
+            actions: None,
+            ..n
+        };
+        assert_eq!(
+            notification_text(&old, 1500),
+            "[Example Chat] Test Contact: Hello (already open)\n  id: n1"
+        );
     }
 }

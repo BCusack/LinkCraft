@@ -29,3 +29,7 @@ The files below were written by hand from the protocol description, not recorded
 | `kdeconnect.pair/request.json`, `reject.json` | synthetic |
 | `kdeconnect.battery/charging.json`, `low.json` | synthetic |
 | `kdeconnect.battery.request/request.json` | synthetic |
+| `kdeconnect.notification/full.json`, `conversation.json`, `cancel.json` | synthetic |
+| `kdeconnect.notification.request/cancel.json` | synthetic |
+| `kdeconnect.notification.reply/reply.json` | synthetic |
+| `kdeconnect.notification.action/open.json` | synthetic |
