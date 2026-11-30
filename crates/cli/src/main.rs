@@ -88,6 +88,14 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
+    /// Sync the clipboard with the phone (Windows): copies here go to the phone, and text the phone sends lands in the clipboard.
+    Clipboard {
+        #[command(flatten)]
+        target: Target,
+        /// Seconds to run (default: until Ctrl+C).
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
     /// Unpair a device here, and on the phone too if it connects in time.
     Unpair {
         device: String,
@@ -121,6 +129,7 @@ async fn main() -> Result<()> {
 
     let mut config = CoreConfig::new(&data_dir, &name);
     config.packet_log = cli.packet_log;
+    config.system_clipboard = matches!(cli.command, Command::Clipboard { .. });
     let core = Core::start(config).await.context("starting the core")?;
     eprintln!(
         "Running as \"{}\" ({}), TCP port {}",
@@ -143,6 +152,7 @@ async fn main() -> Result<()> {
             timeout,
         } => battery(&core, ip, device, timeout).await,
         Command::Unpair { device, wait } => unpair(&core, &device, wait).await,
+        Command::Clipboard { target, timeout } => clipboard(&core, &target, timeout).await,
         Command::Notifications { target, timeout } => notifications(&core, &target, timeout).await,
         Command::Reply {
             reply_id,
@@ -225,6 +235,26 @@ async fn connect_paired(core: &Core, target: &Target) -> Result<String> {
 /// Give the link a moment to deliver the last packet before the core stops.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+async fn clipboard(core: &Core, target: &Target, timeout: Option<u64>) -> Result<()> {
+    let mut events = core.subscribe();
+    let device = connect_paired(core, target).await?;
+    eprintln!("Connected. Syncing the clipboard (text only; Ctrl+C to stop)…");
+    let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(u64::MAX / 4));
+    while let Some(event) = next_event(&mut events, deadline).await? {
+        match event {
+            CoreEvent::ClipboardReceived { device_id } if device_id == device => {
+                let chars = core.clipboard().map_or(0, |c| c.chars().count());
+                println!("Received {chars} characters from the phone.");
+            }
+            CoreEvent::DeviceDisconnected { device_id } if device_id == device => {
+                bail!("the phone disconnected")
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 async fn notifications(core: &Core, target: &Target, timeout: Option<u64>) -> Result<()> {
