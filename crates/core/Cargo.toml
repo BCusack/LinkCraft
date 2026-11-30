@@ -25,6 +25,9 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+
 [dev-dependencies]
 tempfile = "3"
 

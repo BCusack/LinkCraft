@@ -33,3 +33,4 @@ The files below were written by hand from the protocol description, not recorded
 | `kdeconnect.notification.request/cancel.json` | synthetic |
 | `kdeconnect.notification.reply/reply.json` | synthetic |
 | `kdeconnect.notification.action/open.json` | synthetic |
+| `kdeconnect.clipboard/text.json`, `kdeconnect.clipboard.connect/text.json` | synthetic |

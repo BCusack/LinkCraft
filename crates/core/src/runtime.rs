@@ -35,10 +35,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use crate::{
     Error, NetworkPolicy, PROTOCOL_VERSION,
     cert::LocalIdentity,
-    now_secs,
+    now_millis, now_secs, os_clipboard,
     packet::{
-        self, Battery, BatteryRequest, Identity, Notification, NotificationAction,
-        NotificationReply, NotificationRequest, Packet, Pair,
+        self, Battery, BatteryRequest, Clipboard, ClipboardConnect, Identity, Notification,
+        NotificationAction, NotificationReply, NotificationRequest, Packet, Pair,
     },
     store::{TrustStore, TrustedDevice},
     tls::{PIN_MISMATCH, PeerVerifier, client_config, server_config, verification_code},
@@ -52,14 +52,25 @@ const PAIR_CLOCK_TOLERANCE_SECS: i64 = 30 * 60;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Notifications kept per device; the oldest is dropped past this.
 const MAX_NOTIFICATIONS: usize = 200;
+/// Largest clipboard text we send or accept (packets are capped at 1 MiB).
+const MAX_CLIPBOARD_BYTES: usize = 256 * 1024;
+/// How often the system clipboard is checked for changes.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(200);
 
 /// Packet types LinkCraft accepts and sends; advertised in its identity.
-const INCOMING_CAPABILITIES: &[&str] = &[packet::BATTERY, packet::NOTIFICATION];
+const INCOMING_CAPABILITIES: &[&str] = &[
+    packet::BATTERY,
+    packet::NOTIFICATION,
+    packet::CLIPBOARD,
+    packet::CLIPBOARD_CONNECT,
+];
 const OUTGOING_CAPABILITIES: &[&str] = &[
     packet::BATTERY_REQUEST,
     packet::NOTIFICATION_REQUEST,
     packet::NOTIFICATION_REPLY,
     packet::NOTIFICATION_ACTION,
+    packet::CLIPBOARD,
+    packet::CLIPBOARD_CONNECT,
 ];
 
 /// Settings for [`Core::start`].
@@ -75,6 +86,9 @@ pub struct CoreConfig {
     /// Opt-in debug packet log: logs full packets (which can contain personal
     /// data) at `debug` level on the `linkcraft::packets` target.
     pub packet_log: bool,
+    /// Sync the system clipboard (Windows only): send local changes to paired
+    /// devices and write received text into it.
+    pub system_clipboard: bool,
 }
 
 impl CoreConfig {
@@ -86,6 +100,7 @@ impl CoreConfig {
             tcp_ports: crate::TCP_PORT_RANGE,
             network: NetworkPolicy::PrivateOnly,
             packet_log: false,
+            system_clipboard: false,
         }
     }
 
@@ -149,6 +164,19 @@ pub enum CoreEvent {
         device_id: String,
         id: String,
     },
+    /// The device sent new clipboard text; read it with [`Core::clipboard`].
+    /// With `system_clipboard` on, it is already in the system clipboard.
+    ClipboardReceived {
+        device_id: String,
+    },
+}
+
+/// The clipboard as LinkCraft last saw it, from either side.
+#[derive(Default)]
+struct ClipboardState {
+    content: Option<String>,
+    /// Unix milliseconds when `content` was copied (0 = never).
+    timestamp: i64,
 }
 
 /// A device for display: paired, connected, or both.
@@ -198,6 +226,7 @@ struct Shared {
     connecting: Mutex<HashSet<String>>,
     events: broadcast::Sender<CoreEvent>,
     next_conn_id: AtomicU64,
+    clipboard: Mutex<ClipboardState>,
 }
 
 /// The running core. Dropping it stops all tasks and closes all links.
@@ -231,12 +260,16 @@ impl Core {
             connecting: Mutex::new(HashSet::new()),
             events,
             next_conn_id: AtomicU64::new(1),
+            clipboard: Mutex::new(ClipboardState::default()),
         });
 
-        let tasks = vec![
+        let mut tasks = vec![
             tokio::spawn(accept_loop(Arc::clone(&shared), listener)),
             tokio::spawn(udp_loop(Arc::clone(&shared), Arc::clone(&udp))),
         ];
+        if shared.config.system_clipboard {
+            tasks.push(tokio::spawn(clipboard_watch(Arc::clone(&shared))));
+        }
         let core = Self { shared, udp, tasks };
         core.refresh_discovery().await;
         tracing::info!(device_id = %core.device_id(), tcp_port, "core started");
@@ -416,7 +449,7 @@ impl Core {
         self.shared.emit(CoreEvent::Paired {
             device_id: device_id.into(),
         });
-        let _ = send(&tx, battery_request()).await;
+        self.shared.greet(&tx).await;
         Ok(())
     }
 
@@ -562,6 +595,18 @@ impl Core {
         .await
     }
 
+    /// Send clipboard text to every connected paired device. Returns false
+    /// (and sends nothing) when it matches the last clipboard seen from
+    /// either side, which is what stops a received text being echoed back.
+    pub async fn set_clipboard(&self, text: &str) -> Result<bool, Error> {
+        self.shared.set_clipboard(text).await
+    }
+
+    /// The last clipboard text seen from either side.
+    pub fn clipboard(&self) -> Option<String> {
+        self.shared.clipboard.lock().expect("lock").content.clone()
+    }
+
     /// Stop all tasks, close all links, and wait until the listening sockets
     /// are released (so a new core can bind the same ports straight away).
     pub async fn stop(mut self) {
@@ -641,6 +686,109 @@ impl Shared {
                 device_id,
                 packet = %String::from_utf8_lossy(&packet.to_line()).trim_end(),
             );
+        }
+    }
+}
+
+impl Shared {
+    /// First packets on a paired link: ask for the battery, and offer our
+    /// clipboard so whichever side copied last wins.
+    async fn greet(&self, tx: &mpsc::Sender<Packet>) {
+        let _ = send(tx, battery_request()).await;
+        let clip = {
+            let c = self.clipboard.lock().expect("lock");
+            c.content.clone().map(|content| ClipboardConnect {
+                content,
+                timestamp: c.timestamp,
+            })
+        };
+        if let Some(c) = clip {
+            let _ = send(tx, Packet::new(packet::CLIPBOARD_CONNECT, &c)).await;
+        }
+    }
+
+    async fn set_clipboard(&self, text: &str) -> Result<bool, Error> {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(Error::ClipboardTooLarge);
+        }
+        if text.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut c = self.clipboard.lock().expect("lock");
+            if c.content.as_deref() == Some(text) {
+                return Ok(false);
+            }
+            c.content = Some(text.to_string());
+            c.timestamp = now_millis();
+        }
+        let txs: Vec<_> = self
+            .links
+            .lock()
+            .expect("lock")
+            .values()
+            .filter(|l| l.pair == PairState::Paired)
+            .map(|l| l.tx.clone())
+            .collect();
+        let packet = Packet::new(
+            packet::CLIPBOARD,
+            &Clipboard {
+                content: text.to_string(),
+            },
+        );
+        for tx in txs {
+            let _ = send(&tx, packet.clone()).await;
+        }
+        Ok(true)
+    }
+
+    /// Take clipboard text from a device. `timestamp` is set for
+    /// `kdeconnect.clipboard.connect`, which only wins if it is newer.
+    async fn receive_clipboard(&self, device_id: &str, content: String, timestamp: Option<i64>) {
+        if content.is_empty() || content.len() > MAX_CLIPBOARD_BYTES {
+            return;
+        }
+        {
+            let mut c = self.clipboard.lock().expect("lock");
+            if timestamp.is_some_and(|t| t <= 0 || t <= c.timestamp)
+                || c.content.as_deref() == Some(content.as_str())
+            {
+                return;
+            }
+            c.content = Some(content.clone());
+            c.timestamp = timestamp.unwrap_or_else(now_millis);
+        }
+        if self.config.system_clipboard {
+            let written = tokio::task::spawn_blocking(move || os_clipboard::write_text(&content))
+                .await
+                .unwrap_or(false);
+            if !written {
+                tracing::info!(device_id, "could not write the system clipboard");
+            }
+        }
+        self.emit(CoreEvent::ClipboardReceived {
+            device_id: device_id.into(),
+        });
+    }
+}
+
+/// Send system clipboard changes to paired devices. Text we wrote ourselves
+/// comes back here too, and `set_clipboard` drops it as unchanged.
+async fn clipboard_watch(shared: Arc<Shared>) {
+    let mut last = os_clipboard::sequence();
+    let mut tick = tokio::time::interval(CLIPBOARD_POLL);
+    loop {
+        tick.tick().await;
+        let seq = os_clipboard::sequence();
+        if seq == last {
+            continue;
+        }
+        last = seq;
+        let Ok(Some(text)) = tokio::task::spawn_blocking(os_clipboard::read_text).await else {
+            continue;
+        };
+        if let Err(e) = shared.set_clipboard(&text).await {
+            tracing::info!(error = %e, "clipboard not sent");
         }
     }
 }
@@ -951,7 +1099,7 @@ async fn finish_handshake(
         paired,
     });
     if paired {
-        let _ = send(&tx, battery_request()).await;
+        shared.greet(&tx).await;
     }
     Ok(())
 }
@@ -1028,6 +1176,18 @@ async fn handle_packet(shared: &Arc<Shared>, device_id: &str, packet: Packet) {
                 });
             }
             Err(e) => tracing::debug!(device_id, error = %e, "bad battery packet"),
+        },
+        packet::CLIPBOARD => match packet.body::<Clipboard>() {
+            Ok(c) => shared.receive_clipboard(device_id, c.content, None).await,
+            Err(e) => tracing::debug!(device_id, error = %e, "bad clipboard packet"),
+        },
+        packet::CLIPBOARD_CONNECT => match packet.body::<ClipboardConnect>() {
+            Ok(c) => {
+                shared
+                    .receive_clipboard(device_id, c.content, Some(c.timestamp))
+                    .await
+            }
+            Err(e) => tracing::debug!(device_id, error = %e, "bad clipboard packet"),
         },
         packet::NOTIFICATION => match packet.body::<Notification>() {
             Ok(n) => handle_notification(shared, device_id, n),
@@ -1172,7 +1332,7 @@ async fn handle_pair(shared: &Arc<Shared>, device_id: &str, pair: Pair) {
             shared.emit(CoreEvent::Paired {
                 device_id: device_id.into(),
             });
-            let _ = send(&tx, battery_request()).await;
+            shared.greet(&tx).await;
         }
         Then::StartTimeout(ts, event) => {
             shared.emit(event);

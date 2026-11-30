@@ -6,6 +6,8 @@
 
 pub mod cert;
 mod net;
+#[allow(unsafe_code)] // Win32 clipboard calls; each block has a SAFETY note.
+mod os_clipboard;
 pub mod packet;
 mod runtime;
 pub mod store;
@@ -50,6 +52,8 @@ pub enum Error {
     Pairing(String),
     #[error("handshake failed: {0}")]
     Handshake(String),
+    #[error("clipboard text larger than the 256 KiB limit")]
+    ClipboardTooLarge,
     #[error("no free TCP port in {0}..={1}")]
     NoFreePort(u16, u16),
 }

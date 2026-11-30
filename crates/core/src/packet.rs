@@ -20,6 +20,8 @@ pub const NOTIFICATION: &str = "kdeconnect.notification";
 pub const NOTIFICATION_REQUEST: &str = "kdeconnect.notification.request";
 pub const NOTIFICATION_REPLY: &str = "kdeconnect.notification.reply";
 pub const NOTIFICATION_ACTION: &str = "kdeconnect.notification.action";
+pub const CLIPBOARD: &str = "kdeconnect.clipboard";
+pub const CLIPBOARD_CONNECT: &str = "kdeconnect.clipboard.connect";
 
 /// A packet as sent on the wire: `{"id":…,"type":…,"body":{…}}` plus a newline.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -283,6 +285,37 @@ pub struct NotificationAction {
     pub action: String,
 }
 
+/// `kdeconnect.clipboard` body: the sender's clipboard text changed.
+/// `Debug` hides the content.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Clipboard {
+    pub content: String,
+}
+
+impl std::fmt::Debug for Clipboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clipboard { .. }")
+    }
+}
+
+/// `kdeconnect.clipboard.connect` body: the sender's clipboard, sent once
+/// when a device connects. The receiver ignores it if `timestamp` is 0 or
+/// older than its own clipboard. `Debug` hides the content.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipboardConnect {
+    pub content: String,
+    /// Unix time in milliseconds when the content was copied.
+    pub timestamp: i64,
+}
+
+impl std::fmt::Debug for ClipboardConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipboardConnect")
+            .field("timestamp", &self.timestamp)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Device IDs: 32–38 characters of `[a-zA-Z0-9_-]`. We accept `-` and `_` but
 /// never generate them.
 pub fn is_valid_device_id(id: &str) -> bool {
@@ -448,6 +481,21 @@ mod tests {
             message: "Secret reply".into(),
         };
         assert!(!format!("{reply:?}").contains("Secret"));
+    }
+
+    #[test]
+    fn clipboard() {
+        let c: Clipboard = roundtrip("kdeconnect.clipboard/text.json", CLIPBOARD);
+        assert_eq!(c.content, "Copied text");
+        assert!(!format!("{c:?}").contains("Copied"));
+    }
+
+    #[test]
+    fn clipboard_connect() {
+        let c: ClipboardConnect =
+            roundtrip("kdeconnect.clipboard.connect/text.json", CLIPBOARD_CONNECT);
+        assert_eq!(c.timestamp, 1_764_500_000_000);
+        assert!(!format!("{c:?}").contains("Copied"));
     }
 
     #[test]

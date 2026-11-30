@@ -313,3 +313,64 @@ async fn notifications_post_update_cancel_and_dismiss() {
     wait_for(&mut a.events, "n1 dismissed", cancelled("n1")).await;
     assert!(a.core.notifications(&b_id).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clipboard_syncs_without_echo_and_newest_wins_on_connect() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ports = [free_port(), free_port(), free_port(), free_port()];
+    let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
+    let mut b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
+    let (a_id, b_id) = (
+        a.core.device_id().to_string(),
+        b.core.device_id().to_string(),
+    );
+    link(&mut a, &mut b).await;
+    pair(&mut a, &mut b).await;
+    let received = |from: String| move |e: &CoreEvent| matches!(e, CoreEvent::ClipboardReceived { device_id } if *device_id == from);
+
+    // A copies; B receives it, and setting the same text on B sends nothing back.
+    assert!(a.core.set_clipboard("from A").await.unwrap());
+    wait_for(&mut b.events, "b clipboard", received(a_id.clone())).await;
+    assert_eq!(b.core.clipboard().as_deref(), Some("from A"));
+    assert!(!b.core.set_clipboard("from A").await.unwrap());
+    assert!(!a.core.set_clipboard("from A").await.unwrap());
+
+    // Too large is refused.
+    assert!(a.core.set_clipboard(&"x".repeat(300 * 1024)).await.is_err());
+
+    // clipboard.connect: an older timestamp is ignored, a newer one wins.
+    let connect = |content: &str, timestamp: i64| {
+        Packet::new(
+            packet::CLIPBOARD_CONNECT,
+            &packet::ClipboardConnect {
+                content: content.into(),
+                timestamp,
+            },
+        )
+    };
+    b.core
+        .send_packet(&a_id, connect("stale", 1))
+        .await
+        .unwrap();
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 60_000;
+    b.core
+        .send_packet(&a_id, connect("newer", future))
+        .await
+        .unwrap();
+    wait_for(&mut a.events, "a clipboard", received(b_id.clone())).await;
+    assert_eq!(a.core.clipboard().as_deref(), Some("newer"));
+
+    // On reconnect, A offers its clipboard and B (older) takes it.
+    a.core.stop().await;
+    b.core.stop().await;
+    let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
+    let mut b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
+    assert!(a.core.set_clipboard("before connect").await.unwrap());
+    link(&mut a, &mut b).await;
+    wait_for(&mut b.events, "b clipboard on connect", received(a_id)).await;
+    assert_eq!(b.core.clipboard().as_deref(), Some("before connect"));
+}
