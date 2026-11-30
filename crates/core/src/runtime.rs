@@ -165,7 +165,6 @@ struct Shared {
     me: LocalIdentity,
     trust: TrustStore,
     tcp_port: u16,
-    udp: UdpSocket,
     links: Mutex<HashMap<String, Link>>,
     /// Device IDs we are currently opening a connection to.
     connecting: Mutex<HashSet<String>>,
@@ -176,6 +175,9 @@ struct Shared {
 /// The running core. Dropping it stops all tasks and closes all links.
 pub struct Core {
     shared: Arc<Shared>,
+    /// Owned here and by the UDP task only, so stopping those two releases the
+    /// port. Handshake and timer tasks never hold it.
+    udp: Arc<UdpSocket>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -188,7 +190,7 @@ impl Core {
         let device_name = packet::sanitize_device_name(&config.device_name, "LinkCraft PC");
 
         let (listener, tcp_port) = bind_tcp(&config.tcp_ports).await?;
-        let udp = bind_udp(config.udp_port)?;
+        let udp = Arc::new(bind_udp(config.udp_port)?);
         let (events, _) = broadcast::channel(256);
 
         let shared = Arc::new(Shared {
@@ -197,7 +199,6 @@ impl Core {
             me,
             trust,
             tcp_port,
-            udp,
             links: Mutex::new(HashMap::new()),
             connecting: Mutex::new(HashSet::new()),
             events,
@@ -206,9 +207,9 @@ impl Core {
 
         let tasks = vec![
             tokio::spawn(accept_loop(Arc::clone(&shared), listener)),
-            tokio::spawn(udp_loop(Arc::clone(&shared))),
+            tokio::spawn(udp_loop(Arc::clone(&shared), Arc::clone(&udp))),
         ];
-        let core = Self { shared, tasks };
+        let core = Self { shared, udp, tasks };
         core.refresh_discovery().await;
         tracing::info!(device_id = %core.device_id(), tcp_port, "core started");
         Ok(core)
@@ -243,7 +244,7 @@ impl Core {
             .network
             .broadcast_targets(self.shared.config.udp_port)
         {
-            if let Err(e) = self.shared.udp.send_to(&line, target).await {
+            if let Err(e) = self.udp.send_to(&line, target).await {
                 tracing::debug!(%target, error = %e, "identity broadcast failed");
             }
         }
@@ -265,7 +266,7 @@ impl Core {
             )));
         }
         let line = self.shared.identity(None).to_line();
-        self.shared.udp.send_to(&line, addr).await?;
+        self.udp.send_to(&line, addr).await?;
         Ok(())
     }
 
@@ -456,9 +457,17 @@ impl Core {
         send(&tx, battery_request()).await
     }
 
-    /// Stop all tasks and close all links.
-    pub fn shutdown(&mut self) {
-        for t in self.tasks.drain(..) {
+    /// Stop all tasks, close all links, and wait until the listening sockets
+    /// are released (so a new core can bind the same ports straight away).
+    pub async fn stop(mut self) {
+        self.abort_all();
+        for t in std::mem::take(&mut self.tasks) {
+            let _ = t.await;
+        }
+    }
+
+    fn abort_all(&mut self) {
+        for t in &self.tasks {
             t.abort();
         }
         for (_, link) in self.shared.links.lock().expect("lock").drain() {
@@ -469,7 +478,7 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        self.shutdown();
+        self.abort_all();
     }
 }
 
@@ -562,7 +571,10 @@ async fn bind_tcp(ports: &RangeInclusive<u16>) -> Result<(TcpListener, u16), Err
 fn bind_udp(port: u16) -> Result<UdpSocket, Error> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    // Let the stock KDE Connect desktop app (if installed) share the port.
+    // On Unix, let the stock KDE Connect desktop app share the port. Not on
+    // Windows: there SO_REUSEADDR lets any local process bind the same port
+    // and take over unicast packets meant for us.
+    #[cfg(unix)]
     socket.set_reuse_address(true)?;
     socket.set_broadcast(true)?;
     socket.set_nonblocking(true)?;
@@ -571,10 +583,10 @@ fn bind_udp(port: u16) -> Result<UdpSocket, Error> {
 }
 
 /// Receive identity broadcasts and connect to new devices.
-async fn udp_loop(shared: Arc<Shared>) {
+async fn udp_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let (n, from) = match shared.udp.recv_from(&mut buf).await {
+        let (n, from) = match udp.recv_from(&mut buf).await {
             Ok(r) => r,
             Err(e) => {
                 // Windows reports ICMP "port unreachable" from an earlier send
@@ -1025,8 +1037,12 @@ async fn handle_pair(shared: &Arc<Shared>, device_id: &str, pair: Pair) {
 
 /// Drop a pending request (either direction) that nobody answered in time.
 fn spawn_pair_timeout(shared: Arc<Shared>, device_id: String, timestamp: i64) {
+    // Hold only a weak reference while sleeping, so a stopped core is freed.
+    let weak = Arc::downgrade(&shared);
+    drop(shared);
     tokio::spawn(async move {
         tokio::time::sleep(PAIR_TIMEOUT).await;
+        let Some(shared) = weak.upgrade() else { return };
         let timed_out = {
             let mut links = shared.links.lock().expect("lock");
             match links.get_mut(&device_id) {

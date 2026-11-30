@@ -158,7 +158,8 @@ async fn pair_battery_restart_reconnect_and_unpair() {
     assert_eq!(a.core.battery(&b_id).unwrap().current_charge, 76);
 
     // Restart both: they reconnect already paired, no prompts.
-    drop((a, b));
+    a.core.stop().await;
+    b.core.stop().await;
     let mut a = start(da.path(), "Alpha PC", ports[0], ports[1]).await;
     let mut b = start(db.path(), "Beta Phone", ports[2], ports[3]).await;
     assert_eq!(a.core.device_id(), a_id);
@@ -191,7 +192,8 @@ async fn changed_certificate_on_paired_device_is_refused() {
     let b_id = b.core.device_id().to_string();
     link(&mut a, &mut b).await;
     pair(&mut a, &mut b).await;
-    drop((a, b));
+    a.core.stop().await;
+    b.core.stop().await;
 
     // B comes back with the same device ID but a new key.
     LocalIdentity::create_with_id(db.path(), &b_id).unwrap();
