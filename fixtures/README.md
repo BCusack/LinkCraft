@@ -17,3 +17,15 @@ Name files after what they show, for example `stock-app-1.32-charging.json`, and
 - Remove personal data before committing: device names, device IDs, phone numbers, contact names, notification and SMS text, clipboard content, file names. Replace with obvious placeholders (`"Test Phone"`, `"00000000-0000-0000-0000-000000000001"`, `"Hello"`).
 - Every packet type the core parses or sends has at least one fixture and a parse/serialise test against it.
 - Record packets with the opt-in debug packet log only.
+
+## Current fixtures
+
+The files below were written by hand from the protocol description, not recorded from a phone. Replace each with a recorded packet (same file name, personal data removed) once the stock app is paired, and note the app version here.
+
+| File | Source |
+| --- | --- |
+| `kdeconnect.identity/android-udp.json` | synthetic |
+| `kdeconnect.identity/pre-tls.json` | synthetic (LinkCraft's own pre-TLS identity) |
+| `kdeconnect.pair/request.json`, `reject.json` | synthetic |
+| `kdeconnect.battery/charging.json`, `low.json` | synthetic |
+| `kdeconnect.battery.request/request.json` | synthetic |

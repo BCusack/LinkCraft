@@ -30,7 +30,7 @@ Tauri 2 app (Rust core, web UI), speaking the KDE Connect protocol, with scrcpy 
 | --- | --- | --- |
 | Windows UI | Tauri 2.12+ with React/TypeScript | Small, fast native window; easy to share the ArtCraft look |
 | Core service | Rust (tray process, runs at login) | Keeps the connection alive when the window is closed |
-| Sync protocol | KDE Connect protocol via [kdeconnect-proto](https://docs.rs/crate/kdeconnect-proto/latest) 0.2.x (MIT) | Open, TLS-encrypted, LAN-only; MIT avoids GPL; we write each feature as a plugin |
+| Sync protocol | KDE Connect protocol v8, own implementation in `crates/core` (tokio + rustls) | Open, TLS-encrypted, LAN-only; written from the protocol description, so no GPL code. kdeconnect-proto 0.2.1 was evaluated and dropped: its TLS layer skips handshake signature checks (see issue #2) |
 | Phone app (v0.x) | Stock KDE Connect Android app | No Android code needed for the MVP |
 | Phone app (v1) | Own app in Kotlin + Jetpack Compose, installed outside the Play Store (APK) | ArtCraft branding and extra features |
 | Mirroring | [scrcpy](https://github.com/Genymobile/scrcpy) 5.0+, bundled as a sidecar | Apache 2.0, USB or Wi-Fi; v5.0 GPU decoding cuts CPU use to about a tenth |
@@ -90,7 +90,7 @@ Build the Rust core first and test it against the stock KDE Connect app on your 
 | Router or public Wi-Fi blocks UDP broadcast, so discovery fails | Add-by-IP and a QR-code pairing screen |
 | Android battery saver kills the companion in the background | Onboarding step to exempt it; foreground service in own companion |
 | Wi-Fi ADB pairing for scrcpy is fiddly for non-developers | Guided setup screen; USB as the first-run path |
-| kdeconnect-proto is young (0.2.x, few examples, no built-in plugins) | Write plugins ourselves; fork the crate if it stalls |
+| Own protocol implementation drifts from the stock app's behaviour | Recorded-packet fixtures; acceptance tests against the stock Android app |
 | Notification reply needs Windows toast code outside Tauri | Small Rust module on the `windows` crate; build it early in v0.2 |
 | A new KDE Connect app release changes packet details | Pin a tested app version; recorded-packet tests catch breaks |
 | Android developer verification for installs outside the Play Store goes global in 2027 | Register a free limited-distribution (hobbyist) developer account; installing over ADB keeps working regardless |

@@ -1,7 +1,19 @@
 //! LinkCraft core.
 //!
 //! Owns discovery, the TLS link, pairing and every feature plugin. The UI and
-//! the CLI are thin front ends over this crate.
+//! the CLI are thin front ends over this crate: they start a [`Core`], send it
+//! commands and listen to its [`CoreEvent`]s.
+
+pub mod cert;
+mod net;
+pub mod packet;
+mod runtime;
+pub mod store;
+pub mod tls;
+
+pub use crate::net::NetworkPolicy;
+pub use crate::packet::Battery;
+pub use crate::runtime::{Core, CoreConfig, CoreEvent, DeviceSummary};
 
 /// KDE Connect protocol version LinkCraft speaks.
 pub const PROTOCOL_VERSION: u32 = 8;
@@ -15,6 +27,43 @@ pub const TCP_PORT_RANGE: std::ops::RangeInclusive<u16> = 1716..=1764;
 /// Version of this crate, for display in the CLI and UI.
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Errors from the core. Messages never include packet contents.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid packet: {0}")]
+    InvalidPacket(serde_json::Error),
+    #[error("packet larger than the 1 MiB limit")]
+    PacketTooLarge,
+    #[error("certificate error: {0}")]
+    Certificate(String),
+    #[error("invalid device ID")]
+    InvalidDeviceId,
+    #[error("device {0} is not connected")]
+    NotConnected(String),
+    #[error("device {0} is not paired")]
+    NotPaired(String),
+    #[error("pairing: {0}")]
+    Pairing(String),
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+    #[error("no free TCP port in {0}..={1}")]
+    NoFreePort(u16, u16),
+}
+
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+pub(crate) fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 #[cfg(test)]

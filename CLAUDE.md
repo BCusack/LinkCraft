@@ -9,7 +9,7 @@ LinkCraft is a local-first Windows ↔ Android link app (open-source Phone Link 
 ## Stack
 
 - Windows app: Tauri 2 (2.12+), Rust core, React + TypeScript UI.
-- Protocol: KDE Connect protocol v8 via `kdeconnect-proto` (MIT). Each feature is a plugin implementing its `Plugin` trait.
+- Protocol: KDE Connect protocol v8, implemented in `crates/core` (tokio + rustls), written from the protocol description (kdeconnect-meta `protocol.md`). `kdeconnect-proto` was dropped: its TLS layer skips handshake signature checks.
 - Windows notifications: WinRT toast API through the `windows` crate (not the Tauri notification plugin — it can't add a reply box).
 - Mirroring: scrcpy 5.0+ and adb, bundled as sidecars, launched by the core.
 - Android companion (v1.0): Kotlin + Jetpack Compose, distributed as an APK outside the Play Store.

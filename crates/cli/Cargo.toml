@@ -12,8 +12,11 @@ name = "linkcraft-cli"
 path = "src/main.rs"
 
 [dependencies]
-linkcraft-core.workspace = true
+anyhow = "1"
 clap.workspace = true
+linkcraft-core.workspace = true
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
 workspace = true
