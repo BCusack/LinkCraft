@@ -1,0 +1,5 @@
+# Keep LF in the repo on every OS so Windows clones don't produce whole-file diffs.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.icns binary
