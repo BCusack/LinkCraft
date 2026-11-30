@@ -12,7 +12,7 @@ pub mod store;
 pub mod tls;
 
 pub use crate::net::NetworkPolicy;
-pub use crate::packet::Battery;
+pub use crate::packet::{Battery, Notification};
 pub use crate::runtime::{Core, CoreConfig, CoreEvent, DeviceSummary};
 
 /// KDE Connect protocol version LinkCraft speaks.

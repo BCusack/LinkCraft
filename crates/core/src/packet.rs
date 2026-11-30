@@ -16,6 +16,10 @@ pub const IDENTITY: &str = "kdeconnect.identity";
 pub const PAIR: &str = "kdeconnect.pair";
 pub const BATTERY: &str = "kdeconnect.battery";
 pub const BATTERY_REQUEST: &str = "kdeconnect.battery.request";
+pub const NOTIFICATION: &str = "kdeconnect.notification";
+pub const NOTIFICATION_REQUEST: &str = "kdeconnect.notification.request";
+pub const NOTIFICATION_REPLY: &str = "kdeconnect.notification.reply";
+pub const NOTIFICATION_ACTION: &str = "kdeconnect.notification.action";
 
 /// A packet as sent on the wire: `{"id":…,"type":…,"body":{…}}` plus a newline.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -160,6 +164,125 @@ pub struct BatteryRequest {
     pub request: bool,
 }
 
+/// `kdeconnect.notification` body: a phone notification was posted, updated
+/// (same `id`), or closed (`is_cancel`, usually with only `id` set).
+///
+/// `Debug` hides the title, text and conversation so a stray `{:?}` never
+/// logs message content.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Notification {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_cancel: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_clearable: Option<bool>,
+    /// Deprecated by the protocol in favour of `silent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_once: Option<bool>,
+    /// `true` for a notification that already existed (sent on connect),
+    /// `false` for one the phone just received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silent: Option<bool>,
+    /// Unix time in milliseconds, as a string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Group chat name, for conversation notifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// MD5 of the app icon; the icon itself comes as a payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<Vec<ConversationMessage>>,
+    /// Action names; activate one with a `kdeconnect.notification.action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<String>>,
+    /// Present on notifications that take an inline reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_reply_id: Option<String>,
+}
+
+impl Notification {
+    pub fn is_cancel(&self) -> bool {
+        self.is_cancel == Some(true)
+    }
+
+    pub fn can_reply(&self) -> bool {
+        self.request_reply_id.is_some()
+    }
+}
+
+impl std::fmt::Debug for Notification {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Notification")
+            .field("id", &self.id)
+            .field("app_name", &self.app_name)
+            .field("is_cancel", &self.is_cancel)
+            .field("silent", &self.silent)
+            .field("can_reply", &self.can_reply())
+            .field("actions", &self.actions.as_ref().map_or(0, Vec::len))
+            .finish_non_exhaustive()
+    }
+}
+
+/// One message in a conversation notification.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationMessage {
+    pub sender: String,
+    pub content: String,
+}
+
+impl std::fmt::Debug for ConversationMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConversationMessage { .. }")
+    }
+}
+
+/// `kdeconnect.notification.request` body. We send it with `cancel` to close
+/// a notification on the phone. `request` (ask for all) is deprecated: the
+/// phone sends its notifications on connect.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<bool>,
+}
+
+/// `kdeconnect.notification.reply` body: an inline reply to a notification
+/// with a `requestReplyId`. `Debug` hides the message.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationReply {
+    pub request_reply_id: String,
+    pub message: String,
+}
+
+impl std::fmt::Debug for NotificationReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotificationReply")
+            .field("request_reply_id", &self.request_reply_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `kdeconnect.notification.action` body: press one of a notification's actions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationAction {
+    /// The notification ID.
+    pub key: String,
+    pub action: String,
+}
+
 /// Device IDs: 32–38 characters of `[a-zA-Z0-9_-]`. We accept `-` and `_` but
 /// never generate them.
 pub fn is_valid_device_id(id: &str) -> bool {
@@ -250,6 +373,81 @@ mod tests {
         let r: BatteryRequest =
             roundtrip("kdeconnect.battery.request/request.json", BATTERY_REQUEST);
         assert!(r.request);
+    }
+
+    #[test]
+    fn notification_full() {
+        let n: Notification = roundtrip("kdeconnect.notification/full.json", NOTIFICATION);
+        assert!(!n.is_cancel());
+        assert!(n.can_reply());
+        assert_eq!(n.silent, Some(false));
+        assert_eq!(n.actions.as_deref().map(<[String]>::len), Some(2));
+        assert!(n.payload_hash.is_some());
+    }
+
+    #[test]
+    fn notification_conversation() {
+        let n: Notification = roundtrip("kdeconnect.notification/conversation.json", NOTIFICATION);
+        assert_eq!(n.conversation.as_ref().map(Vec::len), Some(2));
+        assert!(n.group_name.is_some());
+    }
+
+    #[test]
+    fn notification_cancel() {
+        let n: Notification = roundtrip("kdeconnect.notification/cancel.json", NOTIFICATION);
+        assert!(n.is_cancel());
+        assert_eq!(n.title, None);
+    }
+
+    #[test]
+    fn notification_request_cancel() {
+        let r: NotificationRequest = roundtrip(
+            "kdeconnect.notification.request/cancel.json",
+            NOTIFICATION_REQUEST,
+        );
+        assert!(r.cancel.is_some());
+        assert_eq!(r.request, None);
+    }
+
+    #[test]
+    fn notification_reply() {
+        let r: NotificationReply = roundtrip(
+            "kdeconnect.notification.reply/reply.json",
+            NOTIFICATION_REPLY,
+        );
+        assert!(!r.message.is_empty());
+    }
+
+    #[test]
+    fn notification_action() {
+        let a: NotificationAction = roundtrip(
+            "kdeconnect.notification.action/open.json",
+            NOTIFICATION_ACTION,
+        );
+        assert_eq!(a.action, "Open");
+    }
+
+    #[test]
+    fn notification_debug_hides_content() {
+        let n: Notification = Packet::parse(&fixture("kdeconnect.notification/conversation.json"))
+            .unwrap()
+            .body()
+            .unwrap();
+        let shown = format!("{n:?}");
+        for secret in [
+            n.title.as_deref().unwrap(),
+            n.text.as_deref().unwrap(),
+            n.ticker.as_deref().unwrap(),
+            n.group_name.as_deref().unwrap(),
+            &n.conversation.as_ref().unwrap()[0].content,
+        ] {
+            assert!(!shown.contains(secret), "Debug shows {secret:?}");
+        }
+        let reply = NotificationReply {
+            request_reply_id: "r".into(),
+            message: "Secret reply".into(),
+        };
+        assert!(!format!("{reply:?}").contains("Secret"));
     }
 
     #[test]

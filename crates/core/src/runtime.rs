@@ -1,4 +1,5 @@
-//! The running core: discovery, connections, pairing and the battery plugin.
+//! The running core: discovery, connections, pairing, and the battery and
+//! notification plugins.
 //!
 //! Connection set-up follows the KDE Connect protocol:
 //! 1. Each side broadcasts its identity over UDP.
@@ -35,7 +36,10 @@ use crate::{
     Error, NetworkPolicy, PROTOCOL_VERSION,
     cert::LocalIdentity,
     now_secs,
-    packet::{self, Battery, BatteryRequest, Identity, Packet, Pair},
+    packet::{
+        self, Battery, BatteryRequest, Identity, Notification, NotificationAction,
+        NotificationReply, NotificationRequest, Packet, Pair,
+    },
     store::{TrustStore, TrustedDevice},
     tls::{PIN_MISMATCH, PeerVerifier, client_config, server_config, verification_code},
 };
@@ -46,10 +50,17 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 const PAIR_CLOCK_TOLERANCE_SECS: i64 = 30 * 60;
 /// Time allowed for TCP connect + plain identity + TLS + encrypted identity.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Notifications kept per device; the oldest is dropped past this.
+const MAX_NOTIFICATIONS: usize = 200;
 
 /// Packet types LinkCraft accepts and sends; advertised in its identity.
-const INCOMING_CAPABILITIES: &[&str] = &[packet::BATTERY];
-const OUTGOING_CAPABILITIES: &[&str] = &[packet::BATTERY_REQUEST];
+const INCOMING_CAPABILITIES: &[&str] = &[packet::BATTERY, packet::NOTIFICATION];
+const OUTGOING_CAPABILITIES: &[&str] = &[
+    packet::BATTERY_REQUEST,
+    packet::NOTIFICATION_REQUEST,
+    packet::NOTIFICATION_REPLY,
+    packet::NOTIFICATION_ACTION,
+];
 
 /// Settings for [`Core::start`].
 #[derive(Debug, Clone)]
@@ -85,7 +96,10 @@ impl CoreConfig {
     }
 }
 
-/// Something the UI or CLI may want to show. Carries no message content.
+/// Something the UI or CLI may want to show.
+///
+/// Only [`CoreEvent::Notification`] carries message content, and its `Debug`
+/// output hides it, so events are safe to log with `{:?}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreEvent {
     DeviceConnected {
@@ -123,6 +137,18 @@ pub enum CoreEvent {
         device_id: String,
         battery: Battery,
     },
+    /// A notification was posted or updated on the phone. Its `silent` flag
+    /// is set for ones that already existed when the phone connected.
+    Notification {
+        device_id: String,
+        notification: Box<Notification>,
+    },
+    /// A notification was closed, on the phone or through
+    /// [`Core::dismiss_notification`].
+    NotificationCancelled {
+        device_id: String,
+        id: String,
+    },
 }
 
 /// A device for display: paired, connected, or both.
@@ -150,6 +176,8 @@ struct Link {
     tx: mpsc::Sender<Packet>,
     pair: PairState,
     battery: Option<Battery>,
+    /// Open notifications, oldest first.
+    notifications: Vec<Notification>,
     task: AbortHandle,
 }
 
@@ -455,6 +483,83 @@ impl Core {
     pub async fn request_battery(&self, device_id: &str) -> Result<(), Error> {
         let tx = self.shared.paired_tx(device_id)?;
         send(&tx, battery_request()).await
+    }
+
+    /// Open notifications on a connected device, oldest first.
+    pub fn notifications(&self, device_id: &str) -> Vec<Notification> {
+        self.shared
+            .links
+            .lock()
+            .expect("lock")
+            .get(device_id)
+            .map(|l| l.notifications.clone())
+            .unwrap_or_default()
+    }
+
+    /// Close a notification on the phone (and here).
+    pub async fn dismiss_notification(&self, device_id: &str, id: &str) -> Result<(), Error> {
+        let tx = self.shared.paired_tx(device_id)?;
+        send(
+            &tx,
+            Packet::new(
+                packet::NOTIFICATION_REQUEST,
+                &NotificationRequest {
+                    cancel: Some(id.into()),
+                    request: None,
+                },
+            ),
+        )
+        .await?;
+        if let Some(l) = self.shared.links.lock().expect("lock").get_mut(device_id) {
+            l.notifications.retain(|n| n.id != id);
+        }
+        self.shared.emit(CoreEvent::NotificationCancelled {
+            device_id: device_id.into(),
+            id: id.into(),
+        });
+        Ok(())
+    }
+
+    /// Send an inline reply to a notification that has a `request_reply_id`.
+    pub async fn reply_notification(
+        &self,
+        device_id: &str,
+        request_reply_id: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        let tx = self.shared.paired_tx(device_id)?;
+        send(
+            &tx,
+            Packet::new(
+                packet::NOTIFICATION_REPLY,
+                &NotificationReply {
+                    request_reply_id: request_reply_id.into(),
+                    message: message.into(),
+                },
+            ),
+        )
+        .await
+    }
+
+    /// Press one of a notification's actions, e.g. "Mark as read".
+    pub async fn notification_action(
+        &self,
+        device_id: &str,
+        id: &str,
+        action: &str,
+    ) -> Result<(), Error> {
+        let tx = self.shared.paired_tx(device_id)?;
+        send(
+            &tx,
+            Packet::new(
+                packet::NOTIFICATION_ACTION,
+                &NotificationAction {
+                    key: id.into(),
+                    action: action.into(),
+                },
+            ),
+        )
+        .await
     }
 
     /// Stop all tasks, close all links, and wait until the listening sockets
@@ -825,6 +930,7 @@ async fn finish_handshake(
             PairState::Unpaired
         },
         battery: None,
+        notifications: Vec::new(),
         task: task.abort_handle(),
     };
     // A new connection from a device replaces any older one (e.g. a link that
@@ -923,8 +1029,48 @@ async fn handle_packet(shared: &Arc<Shared>, device_id: &str, packet: Packet) {
             }
             Err(e) => tracing::debug!(device_id, error = %e, "bad battery packet"),
         },
+        packet::NOTIFICATION => match packet.body::<Notification>() {
+            Ok(n) => handle_notification(shared, device_id, n),
+            Err(e) => tracing::debug!(device_id, error = %e, "bad notification packet"),
+        },
         other => tracing::trace!(device_id, kind = other, "unhandled packet type"),
     }
+}
+
+/// Track a posted, updated or cancelled notification and tell the UI.
+/// The icon payload, if any, is not fetched yet.
+fn handle_notification(shared: &Shared, device_id: &str, n: Notification) {
+    if n.id.is_empty() {
+        return;
+    }
+    let event = {
+        let mut links = shared.links.lock().expect("lock");
+        let Some(link) = links.get_mut(device_id) else {
+            return;
+        };
+        if n.is_cancel() {
+            link.notifications.retain(|x| x.id != n.id);
+            CoreEvent::NotificationCancelled {
+                device_id: device_id.into(),
+                id: n.id,
+            }
+        } else {
+            match link.notifications.iter_mut().find(|x| x.id == n.id) {
+                Some(slot) => *slot = n.clone(),
+                None => {
+                    link.notifications.push(n.clone());
+                    if link.notifications.len() > MAX_NOTIFICATIONS {
+                        link.notifications.remove(0);
+                    }
+                }
+            }
+            CoreEvent::Notification {
+                device_id: device_id.into(),
+                notification: Box::new(n),
+            }
+        }
+    };
+    shared.emit(event);
 }
 
 async fn handle_pair(shared: &Arc<Shared>, device_id: &str, pair: Pair) {
